@@ -250,6 +250,7 @@ int process_file_pattern_web(const char *input, char **dir_out, char **file_out)
         return -1;
     }
     const char *file_after_slash = last_slash + 1;
+    int recursive_dir = (strlen(file_after_slash) == 0);
 
     /* If empty filename (trailing slash), use % wildcard for all files */
     char *file_part = strlen(file_after_slash) > 0 ?
@@ -277,9 +278,15 @@ int process_file_pattern_web(const char *input, char **dir_out, char **file_out)
      * Multi-component paths (e.g. "tools/sources/perl") use % only - the path
      * is already specific enough, and %/ would require a character before the
      * first component, failing to match top-level relative paths. */
+    /* A trailing slash means "this directory and everything below it".
+     * Append % so the pattern matches files directly in the directory
+     * (nothing after the slash) and files in any subdirectory. */
+    const char *subtree = recursive_dir ? "%" : "";
+
     if (needs_prefix) {
         int is_multi = (strchr(dir_part, '/') != NULL);
-        size_t new_len = strlen(dir_part) + 4;  /* %/ + / + \0 */
+        size_t prefix_len = is_multi ? 1 : 2;  /* "%" or "%/" */
+        size_t new_len = strlen(dir_part) + prefix_len + 1 + strlen(subtree) + 1;
         char *prefixed = malloc(new_len);
         if (!prefixed) {
             fprintf(stderr, "Error: Failed to allocate memory for directory prefix\n");
@@ -287,12 +294,12 @@ int process_file_pattern_web(const char *input, char **dir_out, char **file_out)
             free(file_part);
             return -1;
         }
-        snprintf(prefixed, new_len, is_multi ? "%%%s/" : "%%/%s/", dir_part);
+        snprintf(prefixed, new_len, is_multi ? "%%%s/%s" : "%%/%s/%s", dir_part, subtree);
         free(dir_part);
         dir_part = prefixed;
     } else {
         /* Add trailing slash to explicit paths too */
-        size_t new_len = strlen(dir_part) + 2;  /* / + \0 */
+        size_t new_len = strlen(dir_part) + 1 + strlen(subtree) + 1;
         char *with_slash = malloc(new_len);
         if (!with_slash) {
             fprintf(stderr, "Error: Failed to allocate memory for directory slash\n");
@@ -300,13 +307,47 @@ int process_file_pattern_web(const char *input, char **dir_out, char **file_out)
             free(file_part);
             return -1;
         }
-        snprintf(with_slash, new_len, "%s/", dir_part);
+        snprintf(with_slash, new_len, "%s/%s", dir_part, subtree);
         free(dir_part);
         dir_part = with_slash;
     }
 
     *dir_out = dir_part;
     *file_out = file_part;
+    return 0;
+}
+
+int append_file_pattern_condition_web(SqlQueryBuilder *builder,
+                                      const FilePattern *pattern,
+                                      const char *col_prefix) {
+    if (pattern->directory != NULL) {
+        char *escaped_dir = sqlite3_mprintf("%q", pattern->directory);
+        char *escaped_file = sqlite3_mprintf("%q", pattern->filename);
+        int ret = sql_append(builder,
+            "(%sdirectory LIKE %s ESCAPE '\\' AND %sfilename LIKE %s ESCAPE '\\')",
+            col_prefix, escaped_dir, col_prefix, escaped_file);
+        sqlite3_free(escaped_dir);
+        sqlite3_free(escaped_file);
+        return ret;
+    }
+    char *escaped_file = sqlite3_mprintf("%q", pattern->filename);
+    int ret = sql_append(builder,
+        "%sfilename LIKE %s ESCAPE '\\'",
+        col_prefix, escaped_file);
+    sqlite3_free(escaped_file);
+    return ret;
+}
+
+int append_file_filter_condition_web(SqlQueryBuilder *builder,
+                                     const FileFilterList *file_filter,
+                                     const char *col_prefix) {
+    if (sql_append(builder, "(") != 0) return -1;
+    for (int i = 0; i < file_filter->count; i++) {
+        if (i > 0 && sql_append(builder, " OR ") != 0) return -1;
+        if (append_file_pattern_condition_web(builder, &file_filter->patterns[i], col_prefix) != 0)
+            return -1;
+    }
+    if (sql_append(builder, ")") != 0) return -1;
     return 0;
 }
 
@@ -321,33 +362,8 @@ int build_common_filters_web(SqlQueryBuilder *builder,
                                     const char *col_prefix) {
     /* Add file filter (directory + filename) */
     if (file_filter && file_filter->count > 0) {
-        if (sql_append(builder, " AND (") != 0) return -1;
-        for (int i = 0; i < file_filter->count; i++) {
-            if (i > 0) {
-                if (sql_append(builder, " OR ") != 0) return -1;
-            }
-
-            if (file_filter->patterns[i].directory != NULL) {
-                /* Has directory part - filter both columns */
-                char *escaped_dir = sqlite3_mprintf("%q", file_filter->patterns[i].directory);
-                char *escaped_file = sqlite3_mprintf("%q", file_filter->patterns[i].filename);
-                int ret = sql_append(builder,
-                    "(%sdirectory LIKE %s ESCAPE '\\' AND %sfilename LIKE %s ESCAPE '\\')",
-                    col_prefix, escaped_dir, col_prefix, escaped_file);
-                sqlite3_free(escaped_dir);
-                sqlite3_free(escaped_file);
-                if (ret != 0) return -1;
-            } else {
-                /* No directory part - filter filename only */
-                char *escaped_file = sqlite3_mprintf("%q", file_filter->patterns[i].filename);
-                int ret = sql_append(builder,
-                    "%sfilename LIKE %s ESCAPE '\\'",
-                    col_prefix, escaped_file);
-                sqlite3_free(escaped_file);
-                if (ret != 0) return -1;
-            }
-        }
-        if (sql_append(builder, ")") != 0) return -1;
+        if (sql_append(builder, " AND ") != 0) return -1;
+        if (append_file_filter_condition_web(builder, file_filter, col_prefix) != 0) return -1;
     }
 
     /* Add line range filter */

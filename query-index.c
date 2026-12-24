@@ -77,6 +77,7 @@ typedef struct {
 typedef struct {
     char *directory;  /* NULL if no directory part */
     char *filename;   /* Always present */
+    char *raw;        /* Original user text, for warnings and hints */
 } FilePattern;
 
 /* List of file patterns for filtering */
@@ -864,6 +865,15 @@ static void print_all_columns_row(RowData *data) {
  * Returns: 0 on success, -1 on allocation failure */
 /* WEB_SAFE: normalizes file-pattern filters without requiring host services. */
 static int process_file_pattern(const char *input, char **dir_out, char **file_out) {
+#if defined(_WIN32) || defined(__MINGW32__) || defined(__MINGW64__)
+    char normalized_input[PATH_MAX_LENGTH];
+    if (strchr(input, '\\')) {
+        snprintf(normalized_input, sizeof(normalized_input), "%s", input);
+        normalize_path_separators(normalized_input);
+        input = normalized_input;
+    }
+#endif
+
     /* Handle extension shorthand BEFORE wildcard conversion: .c → %.c, .h → %.h, etc.
      * Must use raw input so '.' stays literal rather than becoming '_' (LIKE wildcard). */
     if (input[0] == '.' && input[1] != '/' && input[1] != '.') {
@@ -905,6 +915,7 @@ static int process_file_pattern(const char *input, char **dir_out, char **file_o
         return -1;
     }
     const char *file_after_slash = last_slash + 1;
+    int recursive_dir = (strlen(file_after_slash) == 0);
 
     /* If empty filename (trailing slash), use % wildcard for all files */
     char *file_part = strlen(file_after_slash) > 0 ?
@@ -932,9 +943,15 @@ static int process_file_pattern(const char *input, char **dir_out, char **file_o
      * Multi-component paths (e.g. "tools/sources/perl") use % only — the path
      * is already specific enough, and %/ would require a character before the
      * first component, failing to match top-level relative paths. */
+    /* A trailing slash means "this directory and everything below it".
+     * Append % so the pattern matches files directly in the directory
+     * (nothing after the slash) and files in any subdirectory. */
+    const char *subtree = recursive_dir ? "%" : "";
+
     if (needs_prefix) {
         int is_multi = (strchr(dir_part, '/') != NULL);
-        size_t new_len = strlen(dir_part) + 4;  /* %/ + / + \0 */
+        size_t prefix_len = is_multi ? 1 : 2;  /* "%" or "%/" */
+        size_t new_len = strlen(dir_part) + prefix_len + 1 + strlen(subtree) + 1;
         char *prefixed = malloc(new_len);
         if (!prefixed) {
             fprintf(stderr, "Error: Failed to allocate memory for directory prefix\n");
@@ -942,12 +959,12 @@ static int process_file_pattern(const char *input, char **dir_out, char **file_o
             free(file_part);
             return -1;
         }
-        snprintf(prefixed, new_len, is_multi ? "%%%s/" : "%%/%s/", dir_part);
+        snprintf(prefixed, new_len, is_multi ? "%%%s/%s" : "%%/%s/%s", dir_part, subtree);
         free(dir_part);
         dir_part = prefixed;
     } else {
         /* Add trailing slash to explicit paths too */
-        size_t new_len = strlen(dir_part) + 2;  /* / + \0 */
+        size_t new_len = strlen(dir_part) + 1 + strlen(subtree) + 1;
         char *with_slash = malloc(new_len);
         if (!with_slash) {
             fprintf(stderr, "Error: Failed to allocate memory for directory slash\n");
@@ -955,7 +972,7 @@ static int process_file_pattern(const char *input, char **dir_out, char **file_o
             free(file_part);
             return -1;
         }
-        snprintf(with_slash, new_len, "%s/", dir_part);
+        snprintf(with_slash, new_len, "%s/%s", dir_part, subtree);
         free(dir_part);
         dir_part = with_slash;
     }
@@ -963,6 +980,100 @@ static int process_file_pattern(const char *input, char **dir_out, char **file_o
     *dir_out = dir_part;
     *file_out = file_part;
     return 0;
+}
+
+static int append_file_pattern_condition(SqlQueryBuilder *builder,
+                                         const FilePattern *pattern) {
+    if (pattern->directory != NULL) {
+        char *escaped_dir = sqlite3_mprintf("%q", pattern->directory);
+        char *escaped_file = sqlite3_mprintf("%q", pattern->filename);
+        int ret = sql_append(builder,
+            "(directory LIKE '%s' ESCAPE '\\' AND filename LIKE '%s' ESCAPE '\\')",
+            escaped_dir, escaped_file);
+        sqlite3_free(escaped_dir);
+        sqlite3_free(escaped_file);
+        return ret;
+    }
+    char *escaped_file = sqlite3_mprintf("%q", pattern->filename);
+    int ret = sql_append(builder, "filename LIKE '%s' ESCAPE '\\'", escaped_file);
+    sqlite3_free(escaped_file);
+    return ret;
+}
+
+static int append_file_filter_condition(SqlQueryBuilder *builder,
+                                        const FileFilterList *file_filter) {
+    if (sql_append(builder, "(") != 0) return -1;
+    for (int i = 0; i < file_filter->count; i++) {
+        if (i > 0 && sql_append(builder, " OR ") != 0) return -1;
+        if (append_file_pattern_condition(builder, &file_filter->patterns[i]) != 0) return -1;
+    }
+    if (sql_append(builder, ")") != 0) return -1;
+    return 0;
+}
+
+/* Check whether one normalized file pattern matches any indexed file. */
+static int file_pattern_matches_any_file(CodeIndexDatabase *db, const FilePattern *pattern) {
+    SqlQueryBuilder builder;
+    if (init_sql_builder(&builder) != 0) return 1;
+
+    int matched = 1;  /* On query failure, stay quiet rather than warn wrongly. */
+    if (sql_append(&builder, "SELECT 1 FROM code_index WHERE ") == 0 &&
+        append_file_pattern_condition(&builder, pattern) == 0 &&
+        sql_append(&builder, " LIMIT 1") == 0) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db->db, builder.sql, -1, &stmt, NULL) == SQLITE_OK) {
+            matched = (sqlite3_step(stmt) == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+        }
+    }
+    free_sql_builder(&builder);
+    return matched;
+}
+
+static int directory_component_exists(CodeIndexDatabase *db, const char *name) {
+    SqlQueryBuilder builder;
+    if (init_sql_builder(&builder) != 0) return 0;
+
+    int exists = 0;
+    char *like = sqlite3_mprintf("%%/%s/%%", name);
+    char *escaped = like ? sqlite3_mprintf("%q", like) : NULL;
+    if (escaped &&
+        sql_append(&builder,
+            "SELECT 1 FROM code_index WHERE directory LIKE '%s' ESCAPE '\\' LIMIT 1",
+            escaped) == 0) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db->db, builder.sql, -1, &stmt, NULL) == SQLITE_OK) {
+            exists = (sqlite3_step(stmt) == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+        }
+    }
+    sqlite3_free(like);
+    sqlite3_free(escaped);
+    free_sql_builder(&builder);
+    return exists;
+}
+
+/* Warn for each -f pattern that matches no indexed file. Goes to stderr so
+ * it survives -q and --raw, which suppress the query header. */
+static void warn_unmatched_file_patterns(CodeIndexDatabase *db,
+                                         const FileFilterList *file_filter) {
+    if (!file_filter || file_filter->count == 0) return;
+
+    for (int i = 0; i < file_filter->count; i++) {
+        const FilePattern *pattern = &file_filter->patterns[i];
+        if (file_pattern_matches_any_file(db, pattern)) continue;
+
+        const char *raw = pattern->raw ? pattern->raw : pattern->filename;
+        fprintf(stderr, "Warning: -f pattern '%s' matches no indexed file.\n", raw);
+
+        if (pattern->raw && !strchr(raw, '/') && !strchr(raw, '\\') &&
+            !strchr(raw, '.') && !strchr(raw, '%') && !strchr(raw, '*') &&
+            !strchr(raw, '_') && directory_component_exists(db, raw)) {
+            fprintf(stderr,
+                "  A directory named '%s' exists. Use -f %s/ to match it and its subdirectories.\n",
+                raw, raw);
+        }
+    }
 }
 
 /* Helper function to build common filter clauses (file, context type, extensible columns)
@@ -975,33 +1086,8 @@ static int build_common_filters(SqlQueryBuilder *builder,
                                   WithinRangeList *within_ranges, int debug) {
     /* Add file filter (directory + filename) */
     if (file_filter && file_filter->count > 0) {
-        if (sql_append(builder, " AND (") != 0) return -1;
-        for (int i = 0; i < file_filter->count; i++) {
-            if (i > 0) {
-                if (sql_append(builder, " OR ") != 0) return -1;
-            }
-
-            if (file_filter->patterns[i].directory != NULL) {
-                /* Has directory part - filter both columns */
-                char *escaped_dir = sqlite3_mprintf("%q", file_filter->patterns[i].directory);
-                char *escaped_file = sqlite3_mprintf("%q", file_filter->patterns[i].filename);
-                int ret = sql_append(builder,
-                    "(directory LIKE '%s' ESCAPE '\\' AND filename LIKE '%s' ESCAPE '\\')",
-                    escaped_dir, escaped_file);
-                sqlite3_free(escaped_dir);
-                sqlite3_free(escaped_file);
-                if (ret != 0) return -1;
-            } else {
-                /* No directory part - filter filename only */
-                char *escaped_file = sqlite3_mprintf("%q", file_filter->patterns[i].filename);
-                int ret = sql_append(builder,
-                    "filename LIKE '%s' ESCAPE '\\'",
-                    escaped_file);
-                sqlite3_free(escaped_file);
-                if (ret != 0) return -1;
-            }
-        }
-        if (sql_append(builder, ")") != 0) return -1;
+        if (sql_append(builder, " AND ") != 0) return -1;
+        if (append_file_filter_condition(builder, file_filter) != 0) return -1;
     }
 
     /* Add line range filter */
@@ -2401,6 +2487,78 @@ static int build_query_sql(SqlQueryBuilder *builder, PatternList *patterns,
     return 0;
 }
 
+/* Tell the user when -f dropped matches from an otherwise successful query.
+ * Grouped by directory, capped at three directories plus a remainder line so
+ * a large project with many dropped directories cannot flood the footer. */
+static void print_file_filter_excluded_hint(CodeIndexDatabase *db, PatternList *patterns,
+                                            ContextTypeList *include, ContextTypeList *exclude,
+                                            QueryFilters *filters, FileFilterList *file_filter,
+                                            WithinRangeList *within_ranges, int line_range,
+                                            int debug, int actual_total) {
+    if (!file_filter || file_filter->count == 0 || line_range >= 0) return;
+
+    FileFilterList no_files = {0};
+    int unfiltered_total = get_total_count(db, patterns, include, exclude, filters, &no_files,
+                                           within_ranges, line_range, debug);
+    int excluded = unfiltered_total - actual_total;
+    if (excluded <= 0) return;
+
+    SqlQueryBuilder builder;
+    if (init_sql_builder(&builder) != 0) return;
+    if (sql_append(&builder, "SELECT directory, COUNT(*) FROM code_index WHERE (") != 0 ||
+        build_query_filters(&builder, patterns, include, exclude, filters, &no_files,
+                            within_ranges, line_range, debug) != 0 ||
+        sql_append(&builder, " AND NOT ") != 0 ||
+        append_file_filter_condition(&builder, file_filter) != 0 ||
+        sql_append(&builder, " GROUP BY directory ORDER BY COUNT(*) DESC, directory LIMIT 3") != 0) {
+        free_sql_builder(&builder);
+        return;
+    }
+    if (debug) {
+        printf("SQL: [Excluded by -f] %s\n", builder.sql);
+    }
+
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db->db, builder.sql, -1, &stmt, NULL) != SQLITE_OK) {
+        free_sql_builder(&builder);
+        return;
+    }
+    free_sql_builder(&builder);
+
+    if (line_range < 0) {
+        for (int i = 0; i < patterns->count; i++) {
+            sqlite3_bind_text(stmt, i + 1, patterns->patterns[i], -1, SQLITE_STATIC);
+        }
+    }
+
+    char dirs[3][DIRECTORY_MAX_LENGTH];
+    int counts[3];
+    int shown = 0;
+    int shown_total = 0;
+    while (shown < 3 && sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *dir = (const char *)sqlite3_column_text(stmt, 0);
+        if (!dir) dir = "";
+        snprintf(dirs[shown], sizeof(dirs[shown]), "%s", dir);
+        counts[shown] = sqlite3_column_int(stmt, 1);
+        shown_total += counts[shown];
+        shown++;
+    }
+    sqlite3_finalize(stmt);
+
+    if (shown == 0) return;
+    printf("\n%d more in %s", counts[0], dirs[0]);
+    for (int i = 1; i < shown; i++) {
+        printf(", %d more in %s", counts[i], dirs[i]);
+    }
+    printf(" (excluded by -f)\n");
+
+    int remainder = excluded - shown_total;
+    if (remainder > 0) {
+        printf("... plus %d more %s in other directories\n",
+               remainder, remainder == 1 ? "match" : "matches");
+    }
+}
+
 /* Helper: Print summary statistics at end of query results */
 static void print_summary_stats(CodeIndexDatabase *db, PatternList *patterns,
                                 ContextTypeList *include, ContextTypeList *exclude,
@@ -2432,6 +2590,9 @@ static void print_summary_stats(CodeIndexDatabase *db, PatternList *patterns,
         printf(" (showing first %d)", limit);
     }
     printf("\n");
+
+    print_file_filter_excluded_hint(db, patterns, include, exclude, filters, file_filter,
+                                    within_ranges, line_range, debug, actual_total);
 
     /* Show context type breakdown when limit is hit */
     if (limit > 0 && total_count >= limit) {
@@ -3483,8 +3644,16 @@ int main(int argc, char *argv[]) {
                         retval = 1;
                         goto cleanup;
                     }
+                    char *raw = try_strdup_ctx(argv[i + 1], "Failed to allocate memory for file pattern text");
+                    if (!raw) {
+                        free(dir);
+                        free(file);
+                        retval = 1;
+                        goto cleanup;
+                    }
                     file_filter.patterns[file_filter.count].directory = dir;
                     file_filter.patterns[file_filter.count].filename = file;
+                    file_filter.patterns[file_filter.count].raw = raw;
                     file_filter.count++;
                 }
                 i++;
@@ -4094,6 +4263,8 @@ int main(int argc, char *argv[]) {
         known_extensions.count = 0;
     }
 
+    warn_unmatched_file_patterns(&db, &file_filter);
+
     /* Lookup definitions for --within filter */
     if (within_filter.count > 0) {
         if (lookup_within_definitions(&db, &within_filter, &within_ranges, debug) != 0) {
@@ -4242,6 +4413,9 @@ cleanup:
         }
         if (file_filter.patterns[j].filename) {
             free(file_filter.patterns[j].filename);
+        }
+        if (file_filter.patterns[j].raw) {
+            free(file_filter.patterns[j].raw);
         }
     }
 

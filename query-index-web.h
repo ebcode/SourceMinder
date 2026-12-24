@@ -72,6 +72,7 @@ typedef struct {
 typedef struct {
     char *directory;  /* NULL if no directory part */
     char *filename;   /* Always present */
+    char *raw;        /* Original user text, for warnings and hints */
 } FilePattern;
 
 typedef struct {
@@ -127,6 +128,12 @@ int parse_source_location(const char *source_location, int *start_line,
 const char *map_context_web(const char *token);
 void convert_wildcards_web(const char *pattern, char *output, size_t output_size);
 int  process_file_pattern_web(const char *input, char **dir_out, char **file_out);
+int  append_file_pattern_condition_web(SqlQueryBuilder *builder,
+                                       const FilePattern *pattern,
+                                       const char *col_prefix);
+int  append_file_filter_condition_web(SqlQueryBuilder *builder,
+                                      const FileFilterList *file_filter,
+                                      const char *col_prefix);
 int  build_common_filters_web(SqlQueryBuilder *builder,
                               ContextTypeList *include, ContextTypeList *exclude,
                               QueryFilters *filters, FileFilterList *file_filter,

@@ -35,6 +35,9 @@ void to_lower(char *str);
 void to_lowercase_copy(const char *src, char *dst, size_t size);
 void pluralize_common_word(const char *word, char *output, size_t output_size);
 
+/* On Windows builds, replace '\' path separators with '/'; no-op elsewhere. */
+void normalize_path_separators(char *path);
+
 /* Safe tree-sitter node text extraction
  * Extracts text from a tree-sitter node into buffer. If the text is too long to
  * fit (a legitimately huge string/comment, or a pathologically long identifier),
