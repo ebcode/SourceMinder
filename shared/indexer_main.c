@@ -405,6 +405,7 @@ int indexer_main(int argc, char *argv[], const IndexerConfig *config) {
             while (i + 1 < argc && argv[i + 1][0] != '-') {
                 if (exclude_dirs.count < MAX_EXCLUDE_DIRS) {
                     snprintf(exclude_dirs.dirs[exclude_dirs.count], FILENAME_MAX_LENGTH, "%s", argv[i + 1]);
+                    normalize_path_separators(exclude_dirs.dirs[exclude_dirs.count]);
                     exclude_dirs.count++;
                 }
                 i++;
@@ -414,12 +415,14 @@ int indexer_main(int argc, char *argv[], const IndexerConfig *config) {
             while (i + 1 < argc && argv[i + 1][0] != '-') {
                 if (exclude_files.count < MAX_EXCLUDE_FILES) {
                     snprintf(exclude_files.files[exclude_files.count], FILENAME_MAX_LENGTH, "%s", argv[i + 1]);
+                    normalize_path_separators(exclude_files.files[exclude_files.count]);
                     exclude_files.count++;
                 }
                 i++;
             }
         } else if (argv[i][0] != '-') {
             if (target_count < MAX_TARGETS) {
+                normalize_path_separators(argv[i]);
                 targets[target_count++] = argv[i];
             }
         } else {

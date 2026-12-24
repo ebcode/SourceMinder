@@ -784,6 +784,93 @@ static void emit_nrd_count_sql(WebOutput *wo, const char *flag_suffix,
     free_sql_builder(&b);
 }
 
+static int file_pattern_raw_is_plain_name(const char *raw) {
+    return raw && raw[0] && !strchr(raw, '/') && !strchr(raw, '.') &&
+           !strchr(raw, '%') && !strchr(raw, '*') && !strchr(raw, '_') &&
+           !strchr(raw, '\\');
+}
+
+/* Emit per-pattern probes for the unmatched -f warning (warning when a filter
+ * matches no indexed file). The worker runs each *_SQL probe and appends the
+ * 0/1 result as FILE_FILTER_CHECK_<i> / FILE_FILTER_DIR_<i>; the formatter then
+ * prints the warning and optional directory hint. */
+static void emit_file_pattern_probes(WebOutput *wo, const FileFilterList *file_filter) {
+    if (!file_filter || file_filter->count == 0) return;
+
+    wo_printf(wo, "\nFILE_FILTER_PATTERN_COUNT|%d", file_filter->count);
+    for (int i = 0; i < file_filter->count; i++) {
+        const FilePattern *pattern = &file_filter->patterns[i];
+        const char *raw = pattern->raw ? pattern->raw : pattern->filename;
+        wo_printf(wo, "\nFILE_FILTER_PATTERN_%d|%s", i, raw);
+
+        SqlQueryBuilder b;
+        if (init_sql_builder(&b) != 0) continue;
+        FileFilterList one = {0};
+        one.count = 1;
+        one.patterns[0].directory = pattern->directory;
+        one.patterns[0].filename = pattern->filename;
+        if (sql_append(&b, "SELECT EXISTS(SELECT 1 FROM code_index WHERE ") == 0 &&
+            append_file_filter_condition_web(&b, &one, "") == 0 &&
+            sql_append(&b, ")") == 0) {
+            wo_printf(wo, "\nFILE_FILTER_CHECK_SQL_%d|%s", i, b.sql);
+        }
+        free_sql_builder(&b);
+
+        if (!file_pattern_raw_is_plain_name(raw)) continue;
+        SqlQueryBuilder d;
+        if (init_sql_builder(&d) != 0) continue;
+        char *like = sqlite3_mprintf("%%/%s/%%", raw);
+        char *escaped = like ? sqlite3_mprintf("%q", like) : NULL;
+        if (escaped &&
+            sql_append(&d,
+                "SELECT EXISTS(SELECT 1 FROM code_index WHERE directory LIKE %s ESCAPE '\\')",
+                escaped) == 0) {
+            wo_printf(wo, "\nFILE_FILTER_DIR_SQL_%d|%s", i, d.sql);
+        }
+        sqlite3_free(like);
+        sqlite3_free(escaped);
+        free_sql_builder(&d);
+    }
+}
+
+/* Emit the unfiltered-match count and directory-grouped excluded-match query
+ * for the success-path -f footer. The worker appends FILE_FILTER_UNFILTERED_TOTAL
+ * and FILE_FILTER_EXCLUDED_DIRS (tab-separated directory/count pairs); the
+ * formatter renders the capped footer. */
+static void emit_file_filter_excluded_probes(WebOutput *wo, PatternList *patterns,
+                                             ContextTypeList *include, ContextTypeList *exclude,
+                                             QueryFilters *filters, FileFilterList *file_filter,
+                                             int definition, int debug) {
+    FileFilterList no_files = {0};
+
+    SqlQueryBuilder b;
+    if (init_sql_builder(&b) == 0) {
+        if (sql_append(&b, "SELECT COUNT(*) FROM code_index WHERE (") == 0 &&
+            build_query_filters_web(&b, patterns, include, exclude, filters,
+                                    &no_files, NULL, -1, debug) == 0 &&
+            (definition < 0 ||
+             sql_append(&b, " AND is_definition = %d", definition) == 0)) {
+            wo_printf(wo, "\nFILE_FILTER_UNFILTERED_SQL|%s", b.sql);
+        }
+        free_sql_builder(&b);
+    }
+
+    SqlQueryBuilder d;
+    if (init_sql_builder(&d) == 0) {
+        if (sql_append(&d, "SELECT directory, COUNT(*) FROM code_index WHERE (") == 0 &&
+            build_query_filters_web(&d, patterns, include, exclude, filters,
+                                    &no_files, NULL, -1, debug) == 0 &&
+            sql_append(&d, " AND NOT ") == 0 &&
+            append_file_filter_condition_web(&d, file_filter, "") == 0 &&
+            (definition < 0 ||
+             sql_append(&d, " AND is_definition = %d", definition) == 0) &&
+            sql_append(&d, " GROUP BY directory ORDER BY COUNT(*) DESC, directory LIMIT 3") == 0) {
+            wo_printf(wo, "\nFILE_FILTER_EXCLUDED_DIRS_SQL|%s", d.sql);
+        }
+        free_sql_builder(&d);
+    }
+}
+
 /* Help text for the browser terminal -- mirrors native show_help_compact()
  * (query-index.c) but uses wo_printf.  Database flags (--db-file) and the
  * config-file note are omitted; they are irrelevant in the WASM context. */
@@ -1198,8 +1285,16 @@ char *qi_web_build(const char *command) {
     for (int i = 0; i < cmd.file_count && i < MAX_CONTEXT_TYPES; i++) {
         char *dir = NULL, *file = NULL;
         if (process_file_pattern_web(cmd.files[i], &dir, &file) == 0 && file) {
+            char *raw = cmd_strdup(&cmd, cmd.files[i]);
+            if (!raw) {
+                free(dir);
+                free(file);
+                wo_printf(&wo, "ERROR|out of memory");
+                goto cleanup;
+            }
             file_filter.patterns[file_filter.count].directory = dir;
             file_filter.patterns[file_filter.count].filename = file;
+            file_filter.patterns[file_filter.count].raw = raw;
             file_filter.count++;
         }
     }
@@ -1254,6 +1349,7 @@ char *qi_web_build(const char *command) {
         if (file_filter.count > 0)
             emit_file_filter_count_sql(&wo, &include, &exclude, &filters, &file_filter, cmd.debug);
         emit_header_lines(&wo, &include, &exclude, &filters, cmd.definition, cmd.compact, file_filter.count > 0, cmd.within_count > 0);
+        emit_file_pattern_probes(&wo, &file_filter);
         wo_printf(&wo, "\nLIMIT|%d\nERROR|OK", cmd.limit);
         free_sql_builder(&builder);
         goto cleanup;
@@ -1511,6 +1607,18 @@ char *qi_web_build(const char *command) {
 #undef SHOW_IF
         wo_printf(&wo, " context");
     }
+    emit_file_pattern_probes(&wo, &file_filter);
+
+    /* Probe matches dropped by -f for the success-path footer. Runs the
+     * unfiltered count and a directory-grouped excluded query; skipped for
+     * modes/options that do not show the footer (raw, quiet, proximity,
+     * --within, whose scope is applied later in JS). */
+    if (file_filter.count > 0 && cmd.line_range < 0 && cmd.within_count == 0 &&
+        !cmd.raw && !cmd.quiet) {
+        emit_file_filter_excluded_probes(&wo, &patterns, &include, &exclude,
+                                         &filters, &file_filter, cmd.definition, cmd.debug);
+    }
+
     wo_printf(&wo, "\nERROR|OK");
 
     if (cmd.within_count > 0) {
@@ -1558,6 +1666,7 @@ cleanup:
     for (int i = 0; i < file_filter.count; i++) {
         free(file_filter.patterns[i].directory);
         free(file_filter.patterns[i].filename);
+        free(file_filter.patterns[i].raw);
     }
     for (int i = 0; i < patterns.count; i++) {
         free(patterns.patterns[i]);
@@ -1745,6 +1854,8 @@ static void parse_patterns(const char *build_info, char *out, size_t out_size) {
 }
 
 static int parse_int_value(const char *build_info, const char *key);
+static void print_file_filter_warnings_web(WebOutput *wo, const char *build_info);
+static void print_file_filter_excluded_hint_web(WebOutput *wo, const char *build_info, int total);
 
 /* Print every pre-rendered "HDR|<text>" line from build_info, in order, each on
  * its own line.  qi_web_build composes these from the parsed include/exclude
@@ -1962,6 +2073,9 @@ char *qi_web_format(const char *build_info, const char *rows_tsv,
     /* Search header */
     char patterns_buf[4096] = "";
     parse_patterns(build_info, patterns_buf, sizeof(patterns_buf));
+
+    if (!suppress_header)
+        print_file_filter_warnings_web(&wo, build_info);
 
     /* --raw suppresses all non-source framing (header, table, stats).
      * suppress_header additionally drops just the search/filter header: used by
@@ -2181,6 +2295,7 @@ char *qi_web_format(const char *build_info, const char *rows_tsv,
                 wo_printf(&wo, " (showing first %d)", row_count);
             }
             wo_printf(&wo, "\n");
+            print_file_filter_excluded_hint_web(&wo, build_info, total);
         }
     }
 
@@ -2267,6 +2382,93 @@ static void print_file_filter_hint_web(WebOutput *body, const char *build_info) 
     if (total_files > shown && shown > 0) {
         wo_printf(body, "                  ... plus %d other %s\n",
                   total_files - shown, total_files - shown == 1 ? "file" : "files");
+    }
+}
+
+static void copy_build_value(const char *val, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!val) return;
+    const char *end = strchr(val, '\n');
+    size_t len = end ? (size_t)(end - val) : strlen(val);
+    if (len >= out_size) len = out_size - 1;
+    memcpy(out, val, len);
+    out[len] = '\0';
+}
+
+/* Print the unmatched -f pattern warnings from the worker's probe results.
+ * Absent result lines mean the worker did not run the probes, so nothing is
+ * claimed. Mirrors native warn_unmatched_file_patterns(). */
+static void print_file_filter_warnings_web(WebOutput *wo, const char *build_info) {
+    int count = parse_int_value(build_info, "FILE_FILTER_PATTERN_COUNT");
+    for (int i = 0; i < count; i++) {
+        char key[64];
+        snprintf(key, sizeof(key), "FILE_FILTER_PATTERN_%d", i);
+        const char *raw_val = find_build_line(build_info, key);
+        if (!raw_val) continue;
+        char raw[PATH_MAX_LENGTH];
+        copy_build_value(raw_val, raw, sizeof(raw));
+
+        snprintf(key, sizeof(key), "FILE_FILTER_CHECK_%d", i);
+        const char *check = find_build_line(build_info, key);
+        if (!check || atoi(check) != 0) continue;
+
+        wo_printf(wo, "Warning: -f pattern '%s' matches no indexed file.\n", raw);
+
+        snprintf(key, sizeof(key), "FILE_FILTER_DIR_%d", i);
+        if (parse_int_value(build_info, key) > 0) {
+            wo_printf(wo, "  A directory named '%s' exists. Use -f %s/ to match it and its subdirectories.\n",
+                      raw, raw);
+        }
+    }
+}
+
+/* Footer line for matches dropped by -f on a successful query. Reads the
+ * unfiltered count and capped directory groups round-tripped by the worker.
+ * Mirrors native print_file_filter_excluded_hint(). */
+static void print_file_filter_excluded_hint_web(WebOutput *wo, const char *build_info,
+                                                int total) {
+    if (parse_flag(build_info, "RAW") || parse_flag(build_info, "QUIET")) return;
+    if (find_build_line(build_info, "LINE_RANGE")) return;
+
+    const char *unfiltered_val = find_build_line(build_info, "FILE_FILTER_UNFILTERED_TOTAL");
+    if (!unfiltered_val) return;
+    int unfiltered = atoi(unfiltered_val);
+    int excluded = unfiltered - total;
+    if (excluded <= 0) return;
+
+    const char *rows_val = find_build_line(build_info, "FILE_FILTER_EXCLUDED_DIRS");
+    if (!rows_val) return;
+    char rows[8192];
+    copy_build_value(rows_val, rows, sizeof(rows));
+
+    char dirs[3][DIRECTORY_MAX_LENGTH];
+    int counts[3];
+    int shown = 0;
+    int shown_total = 0;
+    char *saveptr = NULL;
+    char *tok = strtok_r(rows, "\t", &saveptr);
+    while (tok && shown < 3) {
+        char *cnt = strtok_r(NULL, "\t", &saveptr);
+        if (!cnt) break;
+        snprintf(dirs[shown], sizeof(dirs[shown]), "%s", tok);
+        counts[shown] = atoi(cnt);
+        shown_total += counts[shown];
+        shown++;
+        tok = strtok_r(NULL, "\t", &saveptr);
+    }
+    if (shown == 0) return;
+
+    wo_printf(wo, "\n%d more in %s", counts[0], dirs[0]);
+    for (int i = 1; i < shown; i++) {
+        wo_printf(wo, ", %d more in %s", counts[i], dirs[i]);
+    }
+    wo_printf(wo, " (excluded by -f)\n");
+
+    int remainder = excluded - shown_total;
+    if (remainder > 0) {
+        wo_printf(wo, "... plus %d more %s in other directories\n",
+                  remainder, remainder == 1 ? "match" : "matches");
     }
 }
 
@@ -2480,6 +2682,7 @@ char *qi_web_format_files(const char *build_info, const char *rows_tsv,
     WebOutput wo;
     if (wo_init(&wo) != 0) return strdup("Error: out of memory.");
 
+    print_file_filter_warnings_web(&wo, build_info);
     print_alt_warning(&wo, build_info);
     /* Header: "Searching for:" + filter lines, matching native (main() prints
      * the same header before print_files_only -- no leading blank line, and

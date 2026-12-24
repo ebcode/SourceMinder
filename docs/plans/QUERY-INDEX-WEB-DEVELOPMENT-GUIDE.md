@@ -69,6 +69,24 @@ counted with `build_common_filters_web` but *not* the search patterns — mirror
 scope, so it just appends `withinRows.length` — `print_hdr_lines` pluralizes "symbol" from the
 `WITHIN_SYMBOLS` token count and "instance" from `WITHIN_COUNT`).
 
+**Unmatched `-f` warning probes (always emitted when `-f` is used, including `--files`).**
+`FILE_FILTER_PATTERN_COUNT|N` gives the number of patterns; per pattern `i`,
+`FILE_FILTER_PATTERN_i|<raw>` carries the user's text, `FILE_FILTER_CHECK_SQL_i` is
+`SELECT EXISTS(...)` for whether the normalized pattern matches any indexed file, and
+`FILE_FILTER_DIR_SQL_i` (present only when the raw text is a plain name) checks whether a
+directory component of that name exists for the `-f game/` hint. The worker runs each probe and
+appends `FILE_FILTER_CHECK_i|<0 or 1>` and `FILE_FILTER_DIR_i|<0 or 1>`; absent result lines make
+the formatter stay quiet, so an older worker cannot warn wrongly.
+
+**Excluded-match footer probes (success path, non-raw, non-quiet, no proximity/`--within`).**
+`FILE_FILTER_UNFILTERED_SQL` counts matches with the `-f` predicate removed;
+`FILE_FILTER_EXCLUDED_DIRS_SQL` returns up to three directory/count groups for matches dropped
+by `-f`. The worker appends `FILE_FILTER_UNFILTERED_TOTAL|N` and
+`FILE_FILTER_EXCLUDED_DIRS|<dir>\t<count>\t<dir>\t<count>...` (all pairs on one line). It may
+skip these two only when the main query returned zero rows, since the footer is success-path
+only. The formatter computes the remainder from the unfiltered total, so the footer never lists
+more than three directories plus one overflow line.
+
 ## Known Divergences / Deferred
 
 - **`--debug` SQL — intentional divergence (the web's is *better*).** Native prints the

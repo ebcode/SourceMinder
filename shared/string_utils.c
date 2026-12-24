@@ -57,6 +57,17 @@ void to_lowercase_copy(const char *src, char *dst, size_t size) {
     dst[i] = '\0';
 }
 
+void normalize_path_separators(char *path) {
+#if defined(_WIN32) || defined(__MINGW32__) || defined(__MINGW64__)
+    if (!path) return;
+    for (char *p = path; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+#else
+    (void)path;
+#endif
+}
+
 void pluralize_common_word(const char *word, char *output, size_t output_size) {
     if (strcmp(word, "match") == 0) {
         snprintf(output, output_size, "matches");
